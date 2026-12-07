@@ -1,0 +1,714 @@
+diff --git a/verl/utils/qat/ascend_modelslim.py b/verl/utils/qat/ascend_modelslim.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ebf823c28c5b3c10d536a5a10ecf038bccf0dd8
+--- /dev/null
++++ b/verl/utils/qat/ascend_modelslim.py
+@@ -0,0 +1,116 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import json
++import re
++from collections.abc import Iterable, Iterator, Mapping
++from pathlib import Path
++from typing import Any
++
++import torch
++
++from verl.utils.qat.compressed_tensors import _HIGH_PRECISION_DTYPES, _PACKED_EXPERTS, _unpack_experts
++
++
++def detect_ascend_modelslim(model_path: str) -> bool:
++    try:
++        from vllm_ascend.quantization.utils import detect_quantization_method
++    except ImportError:
++        return False
++    return detect_quantization_method(model_path) == "ascend"
++
++
++# Fold expert indices into the quantization template
++# (qat/ascend.py, commit f961788) for the rebuilt recipe tree.
++_EXPERT_INDEX_RE = re.compile(r"(\.experts\.)\d+(\.)")
++
++
++def _modelslim_template_key(name: str) -> str:
++    """Fold an expert index in a weight name to the description's template key.
++
++    ModelSlim descriptions store one template entry per layer (e.g.
++    ``...mlp.experts.0.gate_proj.weight``); vllm-ascend expands that entry to
++    every expert when it creates the engine parameters (modelslim_config
++    normalizes expert indices, vllm_ascend/quantization/configs/
++    modelslim_config.py:669-672). The export side must match that template
++    semantics, otherwise only expert 0 is quantized and the engine's scales
++    for the remaining experts stay at their ``torch.empty`` init. Literal
++    entries in the description still win over the template fallback.
++    """
++    return _EXPERT_INDEX_RE.sub(r"\g<1>0\g<2>", name, count=1)
++
++
++class ModelSlimMxfp8WeightExporter:
++    """Export trainer weights using an existing ModelSlim MXFP8 recipe.
++
++    This class adapts the per-layer metadata in ``quant_model_description.json``
++    to the weight format expected by vLLM-Ascend. It is not a new quantization
++    algorithm: NPU kernels perform the numeric conversion, while this exporter
++    selects tensors marked ``W8A8_MXFP8`` and emits their weights and scales.
++    """
++
++    def __init__(self, quant_description: Mapping[str, Any]):
++        self.quant_description = dict(quant_description)
++        unsupported = sorted(
++            {
++                quant_type
++                for name, quant_type in self.quant_description.items()
++                if name.endswith(".weight") and quant_type not in {"W8A8_MXFP8", "FLOAT"}
++            }
++        )
++        if unsupported:
++            raise NotImplementedError(f"Unsupported Ascend ModelSlim weight quantization types: {unsupported}")
++
++    @classmethod
++    def from_model_path(cls, model_path: str):
++        with (Path(model_path) / "quant_model_description.json").open() as f:
++            return cls(json.load(f))
++
++    @staticmethod
++    def _export_weight(name: str, weight: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
++        import torch_npu
++
++        # Pre-cast
++        # to bf16 (the old stack quantized w.to(torch.bfloat16); pr8511 fed the
++        # raw dtype) and keep the operator's per-group scale grid via
++        # flatten+squeeze (R1 original) instead of the truncated slice.
++        w = weight.to(torch.bfloat16).contiguous()
++        quantized, scale = torch_npu.npu_dynamic_mx_quant(w, axis=-1, dst_type=torch.float8_e4m3fn)
++        yield name, quantized
++        yield name + "_scale", scale.flatten(-2, -1).squeeze(-1)
++
++    def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
++        for name, tensor in weights:
++            packed = _PACKED_EXPERTS.match(name) if tensor.ndim == 3 else None
++            if packed:
++                for weight_name, weight in _unpack_experts(name, tensor):
++                    yield from self._export_selected_weight(weight_name, weight)
++            else:
++                yield from self._export_selected_weight(name, tensor)
++
++    def _export_selected_weight(self, name: str, tensor: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
++        quant_type = self.quant_description.get(name)
++        if quant_type is None and ".experts." in name:
++            # On a literal miss, fall back to the
++            # experts.0 template entry, matching the engine's parameter-creation
++            # semantics (see _modelslim_template_key).
++            quant_type = self.quant_description.get(_modelslim_template_key(name))
++        if (
++            quant_type != "W8A8_MXFP8"
++            or tensor.ndim != 2
++            or tensor.dtype not in _HIGH_PRECISION_DTYPES
++        ):
++            yield name, tensor
++            return
++        yield from self._export_weight(name, tensor)
+diff --git a/verl/utils/qat/compressed_tensors.py b/verl/utils/qat/compressed_tensors.py
+index 6916b6072f3b1b3d4900b0c7442cec72788685b7..e49edf05bccf39935ebd0e092802536beb132d02 100644
+--- a/verl/utils/qat/compressed_tensors.py
++++ b/verl/utils/qat/compressed_tensors.py
+@@ -728,9 +728,10 @@ def dispatch_rollout_weight_quantizer(
+
+     The rollout engine keeps its native ``quantization_config`` unless
+     ``rollout.quantization`` explicitly overrides it. Both native and override
+     compressed-tensors configs use :class:`CompressedTensorsWeightQuantizer`;
+-    native ``Fp8Config`` uses :class:`Fp8ConfigWeightQuantizer`. DeepSeek-V4
++    native ``Fp8Config`` uses :class:`Fp8ConfigWeightQuantizer`; native Ascend
++    ModelSlim MXFP8 uses :class:`verl.utils.qat.ascend_modelslim.ModelSlimMxfp8WeightExporter`. DeepSeek-V4
+     still gets an FP8 quantizer object, but it passes through the private mixed
+     FP8/FP4 layout already produced by Megatron-Bridge.
+     Per-token NVFP4 routed experts use :class:`NVFP4PerTokenWeightQuantizer`. NVFP4 training
+     (``real_nvfp4_bf16_layers`` set) and NVFP4 QAT require them; NVFP4 training also requires the
+@@ -751,9 +752,30 @@ def dispatch_rollout_weight_quantizer(
+     model_types = {
+         getattr(hf_config, "model_type", None),
+         getattr(getattr(hf_config, "text_config", None), "model_type", None),
+     }
+-    if has_override:
++    engine_kwargs = getattr(rollout_config, "engine_kwargs", None) or {}
++    vllm_engine_kwargs = engine_kwargs.get("vllm", {}) or {}
++    engine_quantization = vllm_engine_kwargs.get("quantization")
++    use_ascend = engine_quantization == "ascend"
++    if use_ascend and has_override:
++        raise ValueError(
++            "rollout.quantization and rollout.engine_kwargs.vllm.quantization=ascend specify conflicting "
++            "quantization paths; use only the native Ascend ModelSlim path or the compressed-tensors path"
++        )
++    if (
++        not engine_quantization
++        and not has_override
++        and native is None
++        and getattr(rollout_config, "name", None) == "vllm"
++        and getattr(model_config, "local_path", None) is not None
++    ):
++        from verl.utils.qat.ascend_modelslim import detect_ascend_modelslim
++
++        use_ascend = detect_ascend_modelslim(model_config.local_path)
++    if use_ascend:
++        quantization_config = {"quant_method": "ascend"}
++    elif has_override:
+         if model_types & _DEEPSEEK_V4_MODEL_TYPES:
+             raise NotImplementedError(
+                 "rollout.quantization overrides are not supported for DeepSeek-V4: the trainer exports its "
+                 "checkpoint names (e.g. ffn.experts) and its own FP8/FP4 layout, which the override's "
+@@ -814,8 +836,13 @@ def dispatch_rollout_weight_quantizer(
+
+             quantizer = SGLangMxfp8WeightQuantizer(quantization_config)
+         else:
+             quantizer = CompressedTensorsWeightQuantizer(quantization_config)
++    elif quant_method == "ascend":
++        from verl.utils.qat.ascend_modelslim import ModelSlimMxfp8WeightExporter
++
++        qat_modes = set()
++        quantizer = ModelSlimMxfp8WeightExporter.from_model_path(model_config.local_path)
+     elif "fp8" in quant_method:
+         qat_modes = {"fp8"}
+         quantizer = Fp8ConfigWeightQuantizer(quantization_config, model_types=model_types)
+     else:
+diff --git a/verl/utils/vllm/vllm_quant_utils.py b/verl/utils/vllm/vllm_quant_utils.py
+index 95e938a3e3f8e887df5ab764389a344dce09dd70..d492889e3d231168f0bf211129757e65ad488162 100644
+--- a/verl/utils/vllm/vllm_quant_utils.py
++++ b/verl/utils/vllm/vllm_quant_utils.py
+@@ -23,9 +23,10 @@ the prepare/finalize pair that brackets a bucketed transfer
+ The layout surgery each quantization scheme needs is delegated to a sibling
+ module: ``vllm_fp8_utils`` for ``Fp8LinearMethod`` / ``Fp8MoEMethod``, and
+ ``vllm_fp4_utils`` for ``Mxfp4MoEMethod``. Each exposes a stage/process pair
+ that returns an empty result when the model has no layer it owns, so the
+-dispatch below stays unconditional.
++dispatch below stays unconditional. Ascend ModelSlim layouts use their native
++restore/process hooks below.
+ """
+
+ import importlib.metadata
+ import logging
+@@ -135,14 +136,26 @@ def is_quantized_model(vllm_config):
+
+     if hasattr(vllm_config, "quant_config"):
+         if isinstance(vllm_config.quant_config, Fp8Config):
+             return True
++        elif is_vllm_ascend_mx_quant(vllm_config.quant_config):
++            return True
+         elif is_compressed_tensors_model(vllm_config):
+             return True
+
+     return False
+
+
++def is_vllm_ascend_mx_quant(quant_config):
++    try:
++        from vllm_ascend.quantization import AscendModelSlimConfig
++    except ImportError:
++        return False
++    if not isinstance(quant_config, AscendModelSlimConfig):
++        return False
++    return "W8A8_MXFP8" in quant_config.quant_description.values()
++
++
+ def is_compressed_tensors_model(vllm_config) -> bool:
+     """Compressed-tensors rollout, whose refit weights the trainer already quantized."""
+     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+         CompressedTensorsConfig,
+@@ -207,8 +220,29 @@ def refresh_rocm_attention_weight_caches(model):
+                 live.copy_(rebuilt)
+             module._dsv4_wo_a_bf16 = live
+
+
++def restore_mxfp8_weights_for_loading(model):
++    for _, module in model.named_modules():
++        if not hasattr(module, "_mxfp8_transformed"):
++            continue
++        method = getattr(module, "quant_method", None)
++        scheme = getattr(method, "quant_method", None)
++        restore = getattr(scheme, "restore_weights_for_rl_loading", None)
++        if restore is not None:
++            restore(module)
++
++
++def apply_mxfp8_transformation_after_loading(model):
++    for _, module in model.named_modules():
++        if not hasattr(module, "_mxfp8_original_shapes"):
++            continue
++        method = getattr(module, "quant_method", None)
++        process = getattr(method, "process_weights_after_loading", None)
++        if process is not None:
++            process(module)
++
++
+ def prepare_quanted_weights_for_loading(model):
+     """Restore quantized params to the layout their ``weight_loader`` expects.
+
+     Must run once before the first bucket, and pairs with
+@@ -217,8 +251,9 @@ def prepare_quanted_weights_for_loading(model):
+     by inspecting the model and returns an empty result when it finds nothing,
+     so this is safe to call for any quantization scheme. The returned value is
+     opaque reload state for the paired call.
+     """
++    restore_mxfp8_weights_for_loading(model)
+     reload_state: dict[str, Any] = {
+         "fp8_layers": stage_fp8_params_for_loading(model),
+         "mxfp4_moe_modules": stage_mxfp4_moe_params_for_loading(model),
+         "nvfp4_moe_modules": stage_nvfp4_moe_params_for_loading(model),
+@@ -230,8 +265,9 @@ def prepare_quanted_weights_for_loading(model):
+
+
+ def process_quanted_weights_after_loading(model, reload_state):
+     """Re-apply the inference layout undone by ``prepare_quanted_weights_for_loading``."""
++    apply_mxfp8_transformation_after_loading(model)
+     reload_state = reload_state or {}
+     process_fp8_weights_after_loading(reload_state.get("fp8_layers") or [])
+     process_mxfp4_moe_weights_after_loading(reload_state.get("mxfp4_moe_modules") or [])
+     process_nvfp4_moe_weights_after_loading(reload_state.get("nvfp4_moe_modules") or [])
+@@ -243,8 +279,53 @@ def process_quanted_weights_after_loading(model, reload_state):
+     reset_uncalibrated_kv_cache_scales(model)
+     # Last: the rebuild reads ``wo_a``, which is only back in its inference
+     # layout once the staged FP8 params above have been reinstated.
+     refresh_rocm_attention_weight_caches(model)
++    refresh_ascend_gdn_conv_weights(model)
++
++
++def refresh_ascend_gdn_conv_weights(model):
++    """Repack the GDN conv kernel-layout buffers after every refit.
++
++    ``load_format="dummy"`` fills every persistent tensor -- including the
++    vllm-ascend GDN derived buffer ``ascend_conv1d_weight`` -- with random
++    values. A refit rewrites the source parameters and reprocesses the
++    quantized modules listed above, but the GDN conv is an unquantized
++    layer: no refit step fires its packing hook, so the packed buffer keeps
++    the dummy values and prefill/decode consume them (gdn.py reads the
++    packed weight in every conv call). A native load stays correct only
++    because the initial model-wide processing runs the wrapped hook.
++    Refresh the pack from the already-loaded source weights here so every
++    sync wave ends with real packed conv weights.
++
++    GDN repacking can be disabled with ``VERL_GDN_REPACK=0``.
++    """
++    import os as _os
++    if _os.environ.get("VERL_GDN_REPACK", "1") == "0":
++        return
++    refreshed = 0
++    for module in model.modules():
++        pack = getattr(module, "_pack_conv_weights", None)
++        if pack is None:
++            continue
++        try:
++            pack()
++            refreshed += 1
++        except Exception as e:
++            logger.warning("[GDN-REPACK] %s repack failed: %s: %s",
++                           type(module).__name__, type(e).__name__,
++                           str(e)[:160])
++    if refreshed:
++        logger.info("[GDN-REPACK] refreshed %d GDN conv packs", refreshed)
++        return
++    # Negative sentinel: packed buffers exist but no hook matched. Loud,
++    # not silent -- a vllm-ascend version mismatch must not pass quietly.
++    packed = sum(1 for _n, _p in model.named_parameters()
++                 if _n.endswith("ascend_conv1d_weight"))
++    if packed:
++        logger.warning("[GDN-REPACK] %d packed conv buffers present but no "
++                       "_pack_conv_weights hook matched -- version mismatch? "
++                       "packs NOT refreshed", packed)
+
+
+ def reset_uncalibrated_kv_cache_scales(model):
+     """Reset the q/k/v/prob attention scales to 1.0 when the quant config has no KV cache scheme.
+@@ -274,8 +355,32 @@ def reset_uncalibrated_kv_cache_scales(model):
+         with torch.no_grad():
+             set_default_quant_scales(module, register_buffer=False)
+
+
++def translate_weight_names_for_vllm(weights, model):
++    """Map HF-checkpoint weight names to the vLLM module tree before loading.
++
++    vLLM VLM wrappers (e.g. Qwen3.5, Qwen2.5-VL) register the language model
++    under a vLLM-side prefix (``language_model.*``) while the RL actor state
++    dict uses HF names (``model.language_model.*``). The models expose the
++    mapping via ``hf_to_vllm_mapper``; without applying it here, every weight
++    lookup in ``get_module_from_param_name``/``model.load_weights`` fails and
++    the engine silently keeps its initial (dummy) weights.
++
++    Weights mapped to ``None`` are ignored by vLLM and dropped.
++
++    """
++    mapper = getattr(model, "hf_to_vllm_mapper", None)
++    if mapper is None or not hasattr(mapper, "_map_name"):
++        for name, tensor in weights:
++            yield name, tensor
++        return
++    for name, tensor in weights:
++        mapped_name = mapper._map_name(name)
++        if mapped_name is not None:
++            yield mapped_name, tensor
++
++
+ def load_quanted_weights(weights, model_runner, is_drafter=False):
+     if is_drafter:
+         drafter = getattr(model_runner, "drafter", None)
+         model = drafter.model if drafter is not None and hasattr(drafter, "model") else None
+@@ -285,8 +390,9 @@ def load_quanted_weights(weights, model_runner, is_drafter=False):
+         )
+     else:
+         model = model_runner.model
+     weights = list(weights)
++    weights = list(translate_weight_names_for_vllm(weights, model))
+
+     # Monkey patch the param class to their subclass, as certain models
+     # will check the param type to call the proper weightloader
+     for name, param in model.named_parameters():
+diff --git a/verl/workers/engine/fsdp/expert_export.py b/verl/workers/engine/fsdp/expert_export.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c27f17b6e90f5aa8ea734fdc43eef84c7fd18fe2
+--- /dev/null
++++ b/verl/workers/engine/fsdp/expert_export.py
+@@ -0,0 +1,66 @@
++# Copyright 2024 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++def unfuse_moe_params(weights, model_type: str | None = None, local_expert_ids=None):
++    """Expand Transformers 5 packed MoE expert tensors to vLLM checkpoint keys.
++
++    Transformers 5 stores Qwen-style MoE experts as packed 3D parameters:
++    ``mlp.experts.gate_up_proj`` with shape
++    ``[num_experts, 2 * intermediate_size, hidden_size]`` and
++    ``mlp.experts.down_proj`` with shape
++    ``[num_experts, hidden_size, intermediate_size]``. vLLM's Qwen MoE reload
++    path still accepts the original per-expert checkpoint keys during live
++    weight sync, so stream those keys without materializing a full dict.
++    """
++    for name, tensor in weights:
++        # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
++        # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
++        # index a 2D tensor as 3D during TP slicing.
++        if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
++            yield name, tensor
++            continue
++
++        if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
++            gate, up = tensor.chunk(2, dim=1)
++            base = name.removesuffix(".gate_up_proj")
++            for expert_id in range(tensor.size(0)) if local_expert_ids is None else local_expert_ids:
++                yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
++                yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
++            continue
++
++        if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
++            base = name.removesuffix(".down_proj")
++            for expert_id in range(tensor.size(0)) if local_expert_ids is None else local_expert_ids:
++                yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
++            continue
++
++        yield name, tensor
++
++
++def validate_layout(records, endpoints):
++    """Accept only one complete, static Qwen EP8 replica."""
++    if not isinstance(records, list) or len(records) != 8 or len(set(endpoints)) != 8:
++        return None
++    layout = {}
++    blocks = set()
++    for record in records:
++        if record is None:
++            return None
++        endpoint, ids = record
++        if not ids or ids[0] not in range(0, 256, 32) or list(ids) != list(range(ids[0], ids[0] + 32)):
++            return None
++        layout[endpoint] = tuple(ids)
++        blocks.add(ids[0])
++    if set(layout) != set(endpoints) or len(blocks) != 8:
++        return None
++    return layout
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 3f0f145576e7478894b26023b315e4418b71bdfd..52ffab463fa808930e8e9b09e2c08d0982c8df7e 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -170,8 +170,11 @@ class FSDPEngine(BaseEngine):
+         # defaults so forward_step / optimizer_step can still read them safely.
+         self._autocast_dtype = torch.bfloat16
+         self.scaler = None
+
++        # Trainer-side rollout weight quantizer, set via set_rollout_weight_quantizer.
++        self._rollout_weight_quantizer = None
++
+         if self.engine_config.entropy_from_logits_with_chunking:
+             entropy_from_logits = verl_F.entropy_from_logits_with_chunking
+         else:
+             entropy_from_logits = verl_F.entropy_from_logits
+@@ -969,13 +972,26 @@ class FSDPEngine(BaseEngine):
+                     param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
+                 )
+                 for name, param in params.items()
+             )
+-            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
++            per_tensor_param = unfuse_moe_params(
++                per_tensor_param, self.model_config.hf_config.model_type, kwargs.get("local_expert_ids")
++            )
++
++        if self._rollout_weight_quantizer is not None and not (peft_config is not None and base_sync_done):
++            # Skip the adapter-only LoRA stream: adapters stay in high precision.
++            refresh_scales = getattr(self._rollout_weight_quantizer, "refresh_input_global_scales", None)
++            if refresh_scales is not None:
++                refresh_scales(self.module)
++            per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
+
+         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
+         return per_tensor_param, peft_config_dict
+
++    def set_rollout_weight_quantizer(self, quantizer) -> None:
++        """See :meth:`BaseEngine.set_rollout_weight_quantizer`."""
++        self._rollout_weight_quantizer = quantizer
++
+     def _merged_lora_per_tensor_param(self):
+         """Stream merged (base + LoRA) weights for rollout weight sync.
+
+         ``state_dict()`` returns tensors that alias the live FSDP parameter
+@@ -1009,9 +1025,15 @@ class FSDPEngine(BaseEngine):
+     def _get_hf_export_per_tensor_param(self):
+         """Full HF-format weights for the checkpoint 'hf_model' export, with LoRA adapters merged."""
+         if self._is_lora:
+             return self._merged_lora_per_tensor_param(), None
+-        return self.get_per_tensor_param()
++        quantizer, self._rollout_weight_quantizer = self._rollout_weight_quantizer, None
++        try:
++            # Checkpoints keep the high-precision master weights; only the
++            # rollout sync consumes the quantized stream.
++            return self.get_per_tensor_param()
++        finally:
++            self._rollout_weight_quantizer = quantizer
+
+     def disable_adapter(self) -> ContextManager:
+         return self.module.disable_adapter()
+
+diff --git a/verl/workers/engine/fsdp/utils.py b/verl/workers/engine/fsdp/utils.py
+index d40d3181b0790f0e65ddc81e7ea98a29155eada8..093b8cd769b9ffe4c14ade37dafa6a3307b00c96 100644
+--- a/verl/workers/engine/fsdp/utils.py
++++ b/verl/workers/engine/fsdp/utils.py
+@@ -16,8 +16,9 @@ import os
+
+ from torch.distributed.device_mesh import init_device_mesh
+
+ from verl.utils.device import get_device_name, is_npu_available
++from verl.workers.engine.fsdp.expert_export import unfuse_moe_params as unfuse_moe_params
+
+ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+@@ -84,40 +85,4 @@ def get_sharding_strategy(device_mesh, zero3_enable=True):
+         sharding_strategy = hsdp_strategy
+     else:
+         raise NotImplementedError(f"Get device mesh ndim={device_mesh.ndim}, but only support 1 or 2")
+     return sharding_strategy
+-
+-
+-def unfuse_moe_params(weights, model_type: str | None = None):
+-    """Expand Transformers 5 packed MoE expert tensors to vLLM checkpoint keys.
+-
+-    Transformers 5 stores Qwen-style MoE experts as packed 3D parameters:
+-    ``mlp.experts.gate_up_proj`` with shape
+-    ``[num_experts, 2 * intermediate_size, hidden_size]`` and
+-    ``mlp.experts.down_proj`` with shape
+-    ``[num_experts, hidden_size, intermediate_size]``. vLLM's Qwen MoE reload
+-    path still accepts the original per-expert checkpoint keys during live
+-    weight sync, so stream those keys without materializing a full dict.
+-    """
+-    for name, tensor in weights:
+-        # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
+-        # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
+-        # index a 2D tensor as 3D during TP slicing.
+-        if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
+-            yield name, tensor
+-            continue
+-
+-        if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
+-            gate, up = tensor.chunk(2, dim=1)
+-            base = name.removesuffix(".gate_up_proj")
+-            for expert_id in range(tensor.size(0)):
+-                yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
+-                yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
+-            continue
+-
+-        if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
+-            base = name.removesuffix(".down_proj")
+-            for expert_id in range(tensor.size(0)):
+-                yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
+-            continue
+-
+-        yield name, tensor
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+index 767f2def81cbe74745088120ad6acd5cf69bc7f5..8a6dc819c476e609d0cdbcccc525d2a755f1e627 100644
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -845,10 +845,18 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+             await self.rollout.resume(tags=["weights"])
+         log_gpu_memory_usage("After resume weights", logger=logger)
+
+         # 2. determine if we need a base weight sync (adapter path only)
++        export_kwargs = {}
++        if (
++            os.environ.get("VERL_EP_LOCAL_EXPERT_EXPORT") == "1"
++            and self.config.rollout.name == "vllm"
++            and getattr(self.actor.engine, "_rollout_weight_quantizer", None) is not None
++            and self.actor.engine.model_config.hf_config.model_type == "qwen3_5_moe"
++        ):
++            export_kwargs["local_expert_ids"] = await self.rollout.get_ep_local_export_ids()
+         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+-            layered_summon=self.layered_summon, base_sync_done=True
++            layered_summon=self.layered_summon, base_sync_done=True, **export_kwargs
+         )
+
+         do_lora_base_sync = False
+         if not self.peft_merge and peft_config is not None:
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+index 9677c131e5ed9183dd7645bd71cf2f1416fdba4f..1a75f03dfdbc045c15b3403bb8d56207a461440e 100644
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -349,10 +349,13 @@ class vLLMColocateWorkerExtension:
+         # =========================== step 3: process weights after loading ===========================
+         if peft_config and base_sync_done:
+             logger.info("LoRA adapter sync, no post-process needed")
+         elif is_quantized_model(self.model_runner.vllm_config):
+-            for model, reload_state in quant_reload_states:
+-                process_quanted_weights_after_loading(model, reload_state)
++            from vllm.config import set_current_vllm_config
++
++            with set_current_vllm_config(self.model_runner.vllm_config):
++                for model, reload_state in quant_reload_states:
++                    process_quanted_weights_after_loading(model, reload_state)
+         else:
+             # Some post-load transforms are non-idempotent; run once after all buckets.
+             from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+@@ -421,8 +424,38 @@ class vLLMColocateWorkerExtension:
+                     f"Loading standard weights (non-FP8, async), "
+                     f"loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}"
+                 )
+
++    def get_ep_local_export_layout(self):
++        """Collect receiver ownership before Actor generators enter DTensor collectives."""
++        from vllm.distributed import get_ep_group
++        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
++
++        group = get_ep_group()
++        if group.world_size != 8:
++            return None
++        record = None
++        modules = [m for m in self.model_runner.get_model().modules() if isinstance(m, RoutedExperts)]
++        config = self.model_runner.vllm_config
++        if (len(modules) == 40 and not config.parallel_config.enable_eplb
++                and not config.speculative_config and not config.lora_config):
++            ids = None
++            for mod in modules:
++                if (mod.dynamic_eplb or mod.moe_config.num_experts != 256
++                        or mod.moe_config.num_logical_experts != 256 or mod.moe_config.tp_size != 1):
++                    break
++                local = mod.expert_map_manager.get_local_expert_ids()
++                if ids is not None and local != ids:
++                    break
++                ids = local
++            else:
++                record = (self._get_zmq_handle(), ids)
++        records = [None] * group.world_size
++        torch.distributed.all_gather_object(records, record, group=group.cpu_group)
++        # The DP client returns results only from the first engine. Each of
++        # those TP workers now has the complete cross-DP layout.
++        return records
++
+     def _get_zmq_handle(self) -> str:
+         """Get ZMQ handle for communication.
+
+         Uses Ray job id + replica_rank + rollout-local rank to match the sender
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_async_server.py b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+index a3b1a7819e915c02e98452b87a153604c5a7d6b6..f04271445e9ab4955d785e29234b88cb4beaabc8 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -516,8 +516,12 @@ class vLLMHttpServer:
+     async def run_server(self, args: argparse.Namespace):
+         engine_args = AsyncEngineArgs.from_cli_args(args)
+         usage_context = UsageContext.OPENAI_API_SERVER
+         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
++        quant_config = vllm_config.quant_config
++        logger.info(
++            f"vLLM quantization config type: {type(quant_config).__name__ if quant_config is not None else None}"
++        )
+         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
+
+         fn_args = set(dict(inspect.signature(AsyncLLM.from_vllm_config).parameters).keys())
+         kwargs = {}
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_rollout.py b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
+index 79a08d5d43313fed4400592ad7f639173cbadc90..f2fec72b78de0b020f44dde1e572d26e7cecf898 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_rollout.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
+@@ -25,8 +25,9 @@ When working with Megatron:
+ - Do inference in tp. pp is treated as additional dp
+ - After inference, all the parameters that doesn't belong to this pp rank is freed.
+ """
+
++import asyncio
+ import logging
+ import os
+ import time
+ from typing import Any, Generator, Optional
+@@ -191,8 +192,37 @@ class ServerAdapter(BaseRollout):
+
+         future = self.server_handle.collective_rpc.remote(method, timeout=timeout, args=args, kwargs=kwargs)
+         return future if non_block else await future
+
++    async def get_ep_local_export_ids(self):
++        from verl.workers.engine.fsdp.expert_export import validate_layout
++
++        dist = torch.distributed
++        if (dist.get_world_size() != 8 or self.config.expert_parallel_size != 8
++                or (self.config.tensor_model_parallel_size, self.config.data_parallel_size) not in ((4, 2), (2, 4))
++                or self.config.pipeline_model_parallel_size != 1 or self._pd_role is not None):
++            return None
++
++        endpoints = [None] * 8
++        dist.all_gather_object(endpoints, self.zmq_handle)
++        result = [None, None]
++        if dist.get_rank() == 0:
++            try:
++                reports = await asyncio.wait_for(
++                    self._execute_method("get_ep_local_export_layout", timeout=60), timeout=75
++                )
++                if reports:
++                    result[0] = validate_layout(reports[0], endpoints)
++                if result[0] is None:
++                    logger.warning("EP-local export: incomplete or unsupported ownership; sending full expert weights")
++            except Exception as exc:
++                result[1] = f"{type(exc).__name__}: {exc}"
++        dist.broadcast_object_list(result, src=0)
++        layout, error = result
++        if error is not None:
++            raise RuntimeError(f"EP-local export layout query failed on rank 0: {error}")
++        return None if layout is None else layout[self.zmq_handle]
++
+     async def resume(self, tags: list[str]):
+         """Resume rollout weights or kv cache in GPU memory.
+
+         Args:

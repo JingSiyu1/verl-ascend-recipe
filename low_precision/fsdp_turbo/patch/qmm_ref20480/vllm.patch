@@ -1,0 +1,124 @@
+diff --git a/vllm/model_executor/layers/fused_moe/routed_experts.py b/vllm/model_executor/layers/fused_moe/routed_experts.py
+index 2dafb6c493d6b80b288f52a1659df922b1a86821..79448d69c44c9afa4ccfa1e14ff51d083f26c923 100644
+--- a/vllm/model_executor/layers/fused_moe/routed_experts.py
++++ b/vllm/model_executor/layers/fused_moe/routed_experts.py
+@@ -2,7 +2,9 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+ from collections.abc import Callable, Iterable
++from contextvars import ContextVar
+ from enum import Enum
++import os
+ from typing import TYPE_CHECKING, Any, Literal, cast, overload
+
+ import torch
+@@ -33,6 +35,24 @@ if TYPE_CHECKING:
+
+
+ logger = init_logger(__name__)
++MXFP8_REFIT_PAIR_METRICS: ContextVar[dict[str, int] | None] = ContextVar(
++    "mxfp8_refit_pair_metrics", default=None
++)
++
++
++def _refit_index_key(name: str) -> str | None:
++    parts = name.rsplit(".", 4)[-4:]
++    if len(parts) != 4:
++        return None
++    prefix, expert, projection, kind = parts
++    if (
++        prefix == "experts"
++        and expert.isdecimal()
++        and projection in ("gate_proj", "up_proj", "down_proj")
++        and kind in ("weight", "weight_scale")
++    ):
++        return f"experts.{expert}.{projection}."
++    return None
+
+
+ class FusedMoeWeightScaleSupported(Enum):
+@@ -841,12 +861,72 @@ class RoutedExperts(PluggableLayer):
+         self, weights: Iterable[tuple[str, torch.Tensor]]
+     ) -> Iterable[str]:
+         expert_mapping = self.get_expert_mapping(include_fused=True)
+-        for expert_name, loaded_weight in weights:
++        refit_index = None
++        if (
++            os.environ.get("VERL_EXPERT_REFIT_INDEX") == "1"
++            and (self.ckpt_gate_proj_name, self.ckpt_down_proj_name, self.ckpt_up_proj_name)
++            == ("gate_proj", "down_proj", "up_proj")
++            and not self.lora_base_layer_prefix
++        ):
++            refit_index = {}
++            for entry in expert_mapping:
++                refit_index.setdefault(entry[1], []).append(entry)
++        pair_metrics = MXFP8_REFIT_PAIR_METRICS.get()
++        entries = iter(weights)
++        pending = next(entries, None)
++        while pending is not None:
++            expert_name, loaded_weight = pending
++            pending = None
+             qual_name = f"{self.layer_name}.{expert_name}"
+             # Fused expert weights can be identified by their 3D tensors
+             is_fused = loaded_weight.dim() == 3
+             matched = False
+-            for param_name, weight_name, expert_id, shard_id in expert_mapping:
++            candidates = expert_mapping
++            key = None
++            if refit_index is not None and not is_fused:
++                key = _refit_index_key(qual_name)
++                if key is not None:
++                    candidates = refit_index.get(key, ())
++            if (
++                pair_metrics is not None
++                and key is not None
++                and expert_name.endswith(".weight")
++                and loaded_weight.dim() == 2
++                and loaded_weight.dtype == torch.float8_e4m3fn
++            ):
++                pair_metrics["pair_candidates"] = pair_metrics.get("pair_candidates", 0) + 1
++                if len(candidates) == 1:
++                    prefix, checkpoint_prefix, expert_id, shard_id = candidates[0]
++                    weight_name = qual_name.replace(checkpoint_prefix, prefix)
++                    param_name = weight_name.removeprefix(f"{self.layer_name}.")
++                    scale_name = param_name + "_scale"
++                    weight_param = getattr(self, param_name, None)
++                    scale_param = getattr(self, scale_name, None)
++                    if weight_param is not None and scale_param is not None:
++                        pending = next(entries, None)
++                        if (
++                            pending is not None
++                            and pending[0] == expert_name + "_scale"
++                            and pending[1].dim() == 2
++                        ):
++                            scale = pending[1]
++                            pair_metrics["pair_hits"] = pair_metrics.get("pair_hits", 0) + 1
++                            for target, name, tensor, full_name in (
++                                (weight_param, param_name, loaded_weight, weight_name),
++                                (scale_param, scale_name, scale, weight_name + "_scale"),
++                            ):
++                                if target.weight_loader(
++                                    param=target,
++                                    loaded_weight=tensor,
++                                    weight_name=full_name,
++                                    shard_id=shard_id,
++                                    expert_id=expert_id,
++                                    return_success=True,
++                                ):
++                                    yield name
++                            pending = next(entries, None)
++                            continue
++            for param_name, weight_name, expert_id, shard_id in candidates:
+                 if weight_name not in qual_name:
+                     if matched and is_fused:
+                         break
+@@ -924,6 +1004,9 @@ class RoutedExperts(PluggableLayer):
+                         )
+                         yield param_name
+
++            if pending is None:
++                pending = next(entries, None)
++
+     def get_expert_mapping(
+         self,
+         ckpt_gate_proj_name: str | None = None,

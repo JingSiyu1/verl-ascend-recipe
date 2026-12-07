@@ -1,0 +1,119 @@
+diff --git a/fsdp_turbo/ops/cuda/gdn.py b/fsdp_turbo/ops/cuda/gdn.py
+index 95670ee96f9530f89c80b873fc7775741f81c9fb..4ef4f1797e0e28351f52a4f0d6dcb62764fdea33 100644
+--- a/fsdp_turbo/ops/cuda/gdn.py
++++ b/fsdp_turbo/ops/cuda/gdn.py
+@@ -14,15 +14,16 @@
+
+ import torch
+
++from fsdp_turbo.ops.fla_bridge import call_fla_chunk_gdn_without_head_first
+ from fsdp_turbo.ops.registry import register_op
+
+
+ @register_op("chunk_gated_delta_rule", "cuda")
+ def chunk_gdn_cuda(*args: object, **kwargs: object) -> tuple[torch.Tensor | None, ...]:
+-    """Call FLA chunk GDN through the active FLA backend."""
++    """Call FLA chunk GDN without forwarding the removed ``head_first`` flag."""
+     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+-    return chunk_gated_delta_rule(*args, **kwargs)
++    return call_fla_chunk_gdn_without_head_first(chunk_gated_delta_rule, *args, **kwargs)
+
+
+ @register_op("fused_recurrent_gated_delta_rule", "cuda")
+diff --git a/fsdp_turbo/ops/fla_bridge.py b/fsdp_turbo/ops/fla_bridge.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0aef4084ac56368c75425a707fd39c78fbb20cef
+--- /dev/null
++++ b/fsdp_turbo/ops/fla_bridge.py
+@@ -0,0 +1,52 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Compatibility helpers for FLA APIs that removed ``head_first``."""
++
++import torch
++
++
++def call_fla_chunk_gdn_without_head_first(
++    kernel: object,
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    g: torch.Tensor,
++    beta: torch.Tensor,
++    *extra_args: object,
++    **kwargs: object,
++) -> tuple[torch.Tensor, torch.Tensor | None]:
++    """Call FLA chunk GDN while consuming ``head_first`` at this boundary.
++
++    FLA 0.5 removed ``head_first`` and always expects BTHD inputs. When the
++    caller selects BHTD, the five layout-bearing tensors are transposed before
++    the call and the output is transposed back. Initial state and all other
++    arguments use their original FLA layout.
++    """
++    head_first = bool(kwargs.pop("head_first", False))
++    if head_first:
++        output, state = kernel(
++            q.transpose(1, 2),
++            k.transpose(1, 2),
++            v.transpose(1, 2),
++            g.transpose(1, 2),
++            beta.transpose(1, 2),
++            *extra_args,
++            **kwargs,
++        )
++        return output.transpose(1, 2), state
++    return kernel(q, k, v, g, beta, *extra_args, **kwargs)
++
++
++__all__ = ["call_fla_chunk_gdn_without_head_first"]
+diff --git a/fsdp_turbo/ops/npu/gdn.py b/fsdp_turbo/ops/npu/gdn.py
+index 09b8cdab97a203b4d9d54a042a89b4a42ae5726a..d8665672c34f106f496acbc1859a68c0147b3e64 100644
+--- a/fsdp_turbo/ops/npu/gdn.py
++++ b/fsdp_turbo/ops/npu/gdn.py
+@@ -17,6 +17,7 @@ import logging
+
+ import torch
+
++from fsdp_turbo.ops.fla_bridge import call_fla_chunk_gdn_without_head_first
+ from fsdp_turbo.ops.registry import register_op
+ from fsdp_turbo.utils.device import IS_FLA_NPU_AVAILABLE, IS_MINDSPEED_OPS_AVAILABLE
+ from fsdp_turbo.utils.log import log_warning_once
+@@ -31,17 +32,22 @@ def chunk_gdn_npu(
+     implementation: str = 'auto',
+     **kwargs: object,
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+-    """Use AscendC with fla_npu and MindSpeed Ops, otherwise delegate to FLA."""
++    """Use AscendC with fla_npu and MindSpeed Ops, otherwise delegate to FLA.
++
++    A head_first layout is consumed at this boundary and transposed to BTHD
++    before the FLA call. AscendC still accepts the historical layout flag.
++    """
++    head_first = bool(kwargs.pop('head_first', False))
+     if IS_FLA_NPU_AVAILABLE and IS_MINDSPEED_OPS_AVAILABLE:
+         from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
+
+-        return chunk_gdn_ascendc(*args, **kwargs)
++        return chunk_gdn_ascendc(*args, head_first=head_first, **kwargs)
+     if implementation == 'ascendc':
+         raise RuntimeError('AscendC GDN requires fla_npu and mindspeed_ops.')
+     log_warning_once(logger, 'AscendC GDN is unavailable; attempting FLA fallback.')
+     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+-    return chunk_gated_delta_rule(*args, **kwargs)
++    return call_fla_chunk_gdn_without_head_first(chunk_gated_delta_rule, *args, head_first=head_first, **kwargs)
+
+
+ @register_op('fused_recurrent_gated_delta_rule', 'npu')

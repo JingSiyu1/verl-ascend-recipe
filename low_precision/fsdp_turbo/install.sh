@@ -4,6 +4,14 @@ set -Eeuo pipefail
 
 recipe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work_dir=${WORK_DIR:-"$recipe_dir/../../.."}
+# Keep the default recipe and the QMM experiment on separate dependency trees.
+profile=${FSDPTURBO_RECIPE:-default}
+patch_dir="$recipe_dir/patch/qmm_ref20480"
+case "$profile" in
+    default) fsdp_rev=db33a84024bc263bb95f06e1353caf992060d4fe ;;
+    qmm_ref20480) fsdp_rev=51e398a249534a2a56c20e144f18ea2313592a17 ;;
+    *) echo "Unknown FSDPTURBO_RECIPE: $profile" >&2; exit 2 ;;
+esac
 phase=preflight
 trap 'printf "Installation failed during %s (line %s).\n" "$phase" "$LINENO" >&2' ERR
 
@@ -73,21 +81,35 @@ python -m pip install 'cmake>=3.26.1' ninja 'setuptools-scm>=8' 'setuptools-rust
 
 step "Install vLLM"
 clone_at vllm https://github.com/vllm-project/vllm.git ced6857afa0ea7b2e3f0846a62e1394e90f15607
+if [[ $profile == qmm_ref20480 ]]; then
+    apply_recipe_patches vllm "$patch_dir/vllm.patch"
+fi
 # The recipe uses torch 2.10. The upstream isolated build requests torch 2.13.
 VLLM_TARGET_DEVICE=empty python -m pip install --no-build-isolation -e "$work_dir/vllm"
 
 step "Install vLLM-Ascend requirements and build the extension"
 clone_at vllm-ascend https://github.com/vllm-project/vllm-ascend.git 59ebc4384b340065127e9b1e1bb73a257c51895e
 python -m pip install -r vllm-ascend/requirements.txt
-apply_recipe_patches vllm-ascend "$recipe_dir/../patch/vllm-ascend-attention.patch"
+if [[ $profile == qmm_ref20480 ]]; then
+    apply_recipe_patches vllm-ascend "$patch_dir/vllm-ascend.patch"
+else
+    apply_recipe_patches vllm-ascend "$recipe_dir/../patch/vllm-ascend-attention.patch"
+fi
 COMPILE_CUSTOM_KERNELS=1 python -m pip install --no-build-isolation --no-deps -e "$work_dir/vllm-ascend"
 
 step "Install FSDPTurbo, verl and training extensions"
-clone_at FSDPTurbo "${FSDPTURBO_URL:-https://gitcode.com/Ascend/FSDPTurbo.git}" db33a84024bc263bb95f06e1353caf992060d4fe
+clone_at FSDPTurbo "${FSDPTURBO_URL:-https://gitcode.com/Ascend/FSDPTurbo.git}" "$fsdp_rev"
+if [[ $profile == qmm_ref20480 ]]; then
+    apply_recipe_patches FSDPTurbo "$patch_dir/fsdp.patch"
+fi
 python -m pip install -e "$work_dir/FSDPTurbo"
 
 clone_at verl https://github.com/verl-project/verl.git 07ba1a854e57356ccf1c9d604898607a88e3da3e
-apply_recipe_patches verl "$recipe_dir/../patch/verl.patch" "$recipe_dir/patch/verl-fsdp-turbo.patch"
+if [[ $profile == qmm_ref20480 ]]; then
+    apply_recipe_patches verl "$patch_dir/verl.patch"
+else
+    apply_recipe_patches verl "$recipe_dir/../patch/verl.patch" "$recipe_dir/patch/verl-fsdp-turbo.patch"
+fi
 # Use the vLLM-Ascend Triton version instead of verl's shared NPU pin.
 python -m pip install -r <(sed '/^triton-ascend==/d' verl/requirements-npu.txt)
 python -m pip install --no-deps -e "$work_dir/verl"
@@ -96,6 +118,10 @@ clone_at torchao-ascend https://gitcode.com/Ascend/torchao-ascend.git a92753dee6
 python -m pip install --no-deps 'torchao==0.18.0' -e "$work_dir/torchao-ascend"
 clone_at MindSpeed-Ops https://gitcode.com/ascend/MindSpeed-Ops.git b1ef3adcfc2f0a2932d6b2eb831f275fe1daacfb
 python -m pip install --no-build-isolation --no-deps -e "$work_dir/MindSpeed-Ops"
+
+if [[ $profile == qmm_ref20480 ]]; then
+    python -m pip install wrapt
+fi
 
 step "Restore the recipe runtime versions"
 python -m pip install 'torch-npu==2.10.0.post7' 'transformers==5.22.2' 'triton-ascend==3.6.0.post2' 'xgrammar>=0.2.1,<1.0.0'

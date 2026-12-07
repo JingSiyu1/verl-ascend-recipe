@@ -1,5 +1,8 @@
 # Qwen3.5-35B-A3B MXFP8 GRPO（FSDPTurbo 链路）on Ascend NPU
 
+另见 [QMM、EP 本地权重同步和 QKV 量化复用实验](examples/Qwen3.5-35B-A3B/qmm_ref20480/README.md)。该实验有独立的安装选项、补丁和启动入口。下文描述默认配方。
+
+
 基于 Qwen3.5-35B-A3B 在昇腾 NPU 上进行 GRPO MXFP8 后训练的样例：**FSDPTurbo（训练侧动态 MXFP8）＋ vLLM-Ascend（推理侧 MXFP8 权重加载）**。实测于 1 × Atlas A5（8 × Ascend950DT 96G）。
 
 > 📌 **代码源口径**：全部依赖基于官方仓 commit——verl @ `07ba1a854`、vLLM @ `ced6857`、vLLM-Ascend @ `59ebc4384`、FSDPTurbo（gitcode）@ `db33a840`；未合入上游的其余修正以 patch 随本仓携带（见文末「patch 清单」），本地 patch 不推送到任何仓、进官方的唯一路径是上游 PR。缺失这些 patch 时链路**不报错而是静默产出错误结果**（权重名映射失败 → rollout 输出乱码），因此 `install.sh` 末尾自检为硬性失败。
